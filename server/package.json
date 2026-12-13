@@ -1,0 +1,46 @@
+{
+  "name": "traceflow-server",
+  "version": "1.0.0",
+  "private": true,
+  "description": "TraceFlow API: raw → semi-finished → finished traceability with QR codes",
+  "main": "src/server.js",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "dev:memory": "node src/scripts/devMemory.js",
+    "seed": "node src/seed/seed.js",
+    "test": "jest --runInBand",
+    "lint": "eslint .",
+    "format": "prettier --write \"src/**/*.js\" \"tests/**/*.js\""
+  },
+  "jest": {
+    "testEnvironment": "node",
+    "globalSetup": "<rootDir>/tests/globalSetup.js",
+    "globalTeardown": "<rootDir>/tests/globalTeardown.js",
+    "testTimeout": 30000
+  },
+  "dependencies": {
+    "bcryptjs": "^3.0.3",
+    "cors": "^2.8.6",
+    "dotenv": "^18.0.10",
+    "express": "^5.3.0",
+    "helmet": "^9.0.0",
+    "jsonwebtoken": "^9.0.3",
+    "mongoose": "^9.13.4",
+    "morgan": "^1.12.1",
+    "qrcode": "^1.5.4",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "eslint": "^10.17.0",
+    "globals": "^17.15.0",
+    "jest": "^30.5.2",
+    "mongodb-memory-server": "^12.0.0",
+    "prettier": "^3.10.2",
+    "supertest": "^7.3.2"
+  }
+}
