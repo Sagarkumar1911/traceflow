@@ -2,7 +2,7 @@
  * Runs the API against a throwaway in-memory MongoDB replica set, already seeded.
  * Useful for trying TraceFlow without an Atlas account. Data is lost when it stops.
  *
- * Run: npm run dev:memory
+ 
  */
 const { MongoMemoryReplSet } = require('mongodb-memory-server');
 

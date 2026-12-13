@@ -1,283 +1,197 @@
 # TraceFlow
 
-A MERN traceability system for small manufacturers. Every raw lot, semi-finished batch and finished product gets a QR code and a record of how it was made. One scan shows its full history: **backward** (what went into it) and **forward** (what was made from it).
+A small MERN app for tracing materials in a factory, from raw material to semi-finished to finished product. Every lot gets a QR code, and scanning it shows what went into it and what was made from it.
+
+Built as a practical challenge for the Frigga Cloud Software Developer Intern evaluation.
 
 ## The problem
 
-Small manufacturers often track materials on paper or spreadsheets. When a defect appears, finding which raw lots went into which products is slow and unreliable. TraceFlow records every link between lots as production happens, so the answer is one scan away.
+Small manufacturers often track materials on paper or spreadsheets. When a defect shows up, finding which raw lots went into which products is slow and error-prone. TraceFlow records every link between lots as production happens, so the answer is one scan away.
 
 ## Features
 
-- **Two roles with JWT login.**
-  - **Admin:** manages users, items and recipes, can block lots and sees everything.
-  - **Operator:** receives material, produces and scans.
-- **Master data.**
-  - Items of three types: raw, semi-finished and finished.
-  - Recipes (BOMs) stating how much of each input makes one unit of output. Inputs must be exactly one stage earlier.
-- **Receive raw material.** Creates a lot with a server-generated code such as `RAW-20261213-0001` and a printable QR label.
-- **BOM-driven production with preview.**
-  1. The operator picks the item and quantity.
-  2. The server calculates what is needed, picks lots oldest first (FIFO, split across lots if needed) and shows the plan, or names the item and the missing amount.
-  3. On confirm, it deducts stock and creates the linked output lot in **one MongoDB transaction**.
-- **Double-submit protection.** Each production attempt carries a `requestId`. A double click or retry returns the lot already made instead of producing twice.
-- **Traceability.**
-  - Backward and forward trace trees.
-  - Lot lookup by camera scan or typed code.
-  - Movement history (an append-only audit log).
-- **Blocking.** Admins can block a lot, for example after a quality issue. The app first shows which downstream lots were already made from it.
-- **Dashboard.** Stock per item, lots by status and the latest movements.
-- **Reconciliation check.** Proves that stock on the lots equals received + produced − consumed from the movement log. Shows PASS or FAIL per item.
-- **Validation and errors.**
-  - Zod validation on every body, parameter and query, with field-level 400 errors.
-  - A central error handler that never leaks internals.
+**Admin**
+- Create users (admin or operator)
+- Define items: raw, semi-finished, finished
+- Define recipes (BOM): which inputs, and how much, make one unit of an item
+- Block a lot (for example after a quality issue) and see which lots were made from it
+- Dashboard and a stock reconciliation check
+
+**Operator**
+- Receive raw material, which creates a lot with a QR code
+- Produce semi-finished and finished items: choose the item and quantity, and the app picks the lots (oldest first), shows a preview, then deducts stock and creates the new lot
+- Scan a QR code (or type the lot code) to see its details and history
+- Trace a lot backward (what went into it) or forward (what was made from it)
+
+**Under the hood**
+- JWT login with role checks on the server
+- Production commit runs in one MongoDB transaction, so stock is never half-deducted
+- A `requestId` stops a double click from producing twice
+- Zod validation on every request and one central error handler
+- Append-only movement history
 
 ## Tech stack
 
-| Layer    | Tools                                                                                   |
-| -------- | --------------------------------------------------------------------------------------- |
-| Database | MongoDB (Atlas or any replica set), Mongoose 9                                          |
-| API      | Node.js 20+, Express 5, Zod 4, jsonwebtoken, bcryptjs, qrcode, helmet, cors, morgan     |
-| Client   | React 19, Vite 8, React Router 7, Tailwind CSS 4, axios, html5-qrcode                   |
-| Testing  | Jest 30, Supertest, mongodb-memory-server (in-memory replica set)                       |
-| Quality  | ESLint 9 (flat config), Prettier                                                        |
+| Part | Tools |
+| --- | --- |
+| Database | MongoDB, Mongoose |
+| Backend | Node.js, Express, Zod, JWT, bcryptjs, qrcode |
+| Frontend | React, Vite, React Router, Tailwind CSS, axios, html5-qrcode |
+| Testing | Jest, Supertest, mongodb-memory-server |
+| Quality | ESLint, Prettier |
 
-## Architecture overview
+## Architecture
 
 ```mermaid
 flowchart LR
-  A[Admin] -->|creates| I[Items]
-  A -->|defines| R[Recipes / BOM]
-  O[Operator] -->|receives| RL[Raw lot + QR]
-  O -->|produce: item + qty| P[Preview: FIFO plan]
-  R --> P
-  RL --> P
-  P -->|confirm, one transaction| SL[Semi-finished lot + QR]
-  SL --> P2[Produce finished]
-  P2 --> FL[Finished lot + QR]
-  FL -->|scan| T[Trace: backward and forward]
+  A[Admin] -->|creates| I[Items and recipes]
+  O[Operator] -->|receives| R[Raw lot + QR]
+  R --> P[Preview: oldest lots first]
+  I --> P
+  P -->|confirm: one transaction| S[Semi-finished lot + QR]
+  S --> F[Finished lot + QR]
+  F -->|scan| T[Trace: backward and forward]
 ```
 
-The server is layered so that each file has one job:
+Request flow on the server:
 
 ```
-request → route → auth / role middleware → Zod validate → controller → service → Mongoose model
-                                                                 ↘ errors → central errorHandler
+route -> authenticate -> requireRole -> validate (Zod) -> controller -> service -> model
+                                                  any error -> central error handler
 ```
 
-- **Routes** declare the URL, who may call it and which schema validates it.
-- **Controllers** are thin. They call a service and send `{ success, data }`.
-- **Services** hold the business rules: `lotService`, `productionService`, `traceService`, `dashboardService` and `reconciliationService`.
-- **Models** hold the schema, indexes and model-level safety, such as append-only movements and hiding the password hash.
-
-See [ARCHITECTURE.md](ARCHITECTURE.md) for how the key flows work.
+Controllers stay thin, and the business rules live in the services (`productionService`, `traceService`, and so on). All three lot stages live in one `lots` collection, and each lot stores its `parents`, so both trace directions use the same simple queries.
 
 ```
 traceflow/
-├── server/
-│   ├── src/
-│   │   ├── app.js, server.js
-│   │   ├── config/        env (validated), db, constants
-│   │   ├── models/        User, Item, Recipe, Lot, Movement, Counter
-│   │   ├── routes/  controllers/  services/  validators/
-│   │   ├── middleware/    auth, role, validate, errorHandler
-│   │   ├── utils/         AppError, generateLotCode, transaction, quantity, token, response
-│   │   ├── seed/seed.js   full demo data
-│   │   └── scripts/devMemory.js   run without Atlas
-│   └── tests/             Jest + Supertest
-└── client/src/
-    ├── api/  context/  hooks/  routes/ProtectedRoute.jsx
-    ├── components/        Navbar, DataTable, QRDisplay, QRScanner, TraceTree, StatusBadge, Toast, …
-    └── pages/             Login, Dashboard, Items, Recipes, Users, ReceiveLot, Produce, Lots, LotDetail, Scan, Reconciliation
+├── server/   src/ (models, routes, controllers, services, validators, middleware, utils, seed)  tests/
+└── client/   src/ (api, context, hooks, components, pages)
 ```
 
 ## Setup
 
-Requires **Node.js 20 or later**.
+You need Node.js 20 or later.
+
+```bash
+git clone https://github.com/<your-username>/<repo-name>.git
+cd <repo-name>
+cd server && npm install
+cd ../client && npm install
+```
+
+## Run
 
 ### Quick start (no database needed)
 
-This runs the API on a throwaway in-memory MongoDB replica set, already seeded with demo data. The data is lost when it stops.
+This starts the API on a temporary in-memory MongoDB with demo data. The data is lost when you stop it.
 
 ```bash
-cd server && npm install && npm run dev:memory      # API on http://localhost:5000/api
-cd client && npm install && npm run dev             # App on http://localhost:5173
-```
+# terminal 1
+cd server
+npm run dev:memory     # API on http://localhost:5000/api
 
-The first run downloads a MongoDB binary of about 85 MB for `mongodb-memory-server`.
+# terminal 2
+cd client
+npm run dev            # app on http://localhost:5173
+```
 
 ### With MongoDB Atlas
 
-1. Create a free Atlas cluster. Atlas clusters are replica sets, which transactions need.
-2. Copy `server/.env.example` to `server/.env` and set the variables below.
-3. Run:
+Transactions need a replica set, and Atlas provides one.
+
+1. Copy `server/.env.example` to `server/.env` and fill in the values below.
+2. Copy `client/.env.example` to `client/.env`.
+3. Load the demo data and start the API:
 
 ```bash
 cd server
-npm install
-npm run seed          # demo data; refuses if users exist. Use: npm run seed -- --reset
-npm run dev           # http://localhost:5000/api
-
-cd ../client
-cp .env.example .env  # VITE_API_URL=/api works in development (Vite proxies to :5000)
-npm install
-npm run dev           # http://localhost:5173
+npm run seed
+npm run dev
 ```
 
-| Variable         | Purpose                                                          |
-| ---------------- | ---------------------------------------------------------------- |
-| `PORT`           | API port (default 5000)                                          |
-| `MONGODB_URI`    | MongoDB connection string. Must be a replica set (Atlas is one). |
-| `JWT_SECRET`     | Signing secret, at least 32 characters                           |
-| `JWT_EXPIRES_IN` | Token lifetime, e.g. `8h`                                        |
-| `CLIENT_ORIGIN`  | Allowed CORS origin for the client                               |
-| `VITE_API_URL`   | (client) API base URL; `/api` in development                     |
+| Variable | Purpose |
+| --- | --- |
+| `PORT` | API port (default 5000) |
+| `MONGODB_URI` | MongoDB connection string |
+| `JWT_SECRET` | Signing secret, at least 32 characters |
+| `JWT_EXPIRES_IN` | Token lifetime, for example `8h` |
+| `CLIENT_ORIGIN` | Allowed frontend origin, `http://localhost:5173` |
+| `VITE_API_URL` | (client) API base URL, `/api` in development |
 
-The server validates its environment on start and exits with a clear message if something is missing.
+### Demo logins
 
-### Demo logins (created by the seed)
-
-| Role     | Email                      | Password         |
-| -------- | -------------------------- | ---------------- |
-| Admin    | `admin@traceflow.local`    | `Admin@12345`    |
+| Role | Email | Password |
+| --- | --- | --- |
+| Admin | `admin@traceflow.local` | `Admin@12345` |
 | Operator | `operator@traceflow.local` | `Operator@12345` |
 
-The seed creates:
+The seed creates a small demo: raw items (steel sheet, paint, screws), semi-finished items, a finished item, their recipes, some raw lots and a few production runs. Open a finished lot and choose **Backward** to see the trace.
 
-- 3 raw items: Steel Sheet, Grey Paint and M6 Screw.
-- 2 semi-finished items: Cut Panel and Hardware Kit.
-- 1 finished item: Steel Cabinet.
-- Their recipes, 4 raw lots, and 3 production runs.
+## Screenshots and demo
 
-So the trace already has data. Open a `FIN-…` lot and choose **Backward**.
+[FILL IN: add 4 to 6 screenshots to `docs/screenshots/` and link them here, for example the Produce preview, Lot Detail with trace, Dashboard and Reconciliation.]
 
-All demo names and suppliers are invented.
+![Produce preview](docs/screenshots/produce-preview.png)
+![Lot trace](docs/screenshots/lot-trace.png)
 
-## API
+Demo video: [FILL IN: link]
 
-Base path `/api`. Success: `{ success: true, data }`. Error: `{ success: false, message, errors? }`, where `errors` is `[{ field, message }]`.
+## API overview
 
-| Method | Path                         | Who            | Purpose                                                       |
-| ------ | ---------------------------- | -------------- | ------------------------------------------------------------- |
-| GET    | `/health`                    | public         | Health check                                                  |
-| POST   | `/auth/login`                | public         | Email + password → `{ token, user }`                          |
-| GET    | `/auth/me`                   | logged in      | Current user                                                  |
-| POST   | `/users`                     | admin          | Create a user                                                 |
-| GET    | `/users`                     | admin          | List users                                                    |
-| PATCH  | `/users/:id`                 | admin          | Change name, role or active state (not your own)              |
-| POST   | `/items`                     | admin          | Create an item                                                |
-| GET    | `/items?type=&active=`       | logged in      | List items                                                    |
-| PATCH  | `/items/:id`                 | admin          | Change name, unit or active state (code and type are fixed)   |
-| POST   | `/recipes`                   | admin          | Create a recipe (stage rule enforced)                         |
-| GET    | `/recipes`                   | logged in      | List recipes                                                  |
-| GET    | `/recipes/:outputItemId`     | logged in      | Recipe for one item                                           |
-| PUT    | `/recipes/:id`               | admin          | Replace a recipe's inputs                                     |
-| POST   | `/lots/receive`              | admin/operator | Receive a raw lot                                             |
-| GET    | `/lots?type=&status=&item=&search=&page=&limit=` | logged in | Filtered, searchable, paginated list             |
-| GET    | `/lots/code/:lotCode`        | logged in      | Lot details and movement history (used after a scan)          |
-| GET    | `/lots/:id/qr`               | logged in      | QR image as a PNG data URL (encodes only the lot code)        |
-| PATCH  | `/lots/:id/block`            | admin          | Block a lot; returns the affected downstream lots             |
-| PATCH  | `/lots/:id/unblock`          | admin          | Unblock a lot                                                 |
-| POST   | `/production/preview`        | admin/operator | `{ outputItemId, quantity }` → FIFO plan or shortages; no writes |
-| POST   | `/production`                | admin/operator | `{ outputItemId, quantity, requestId }` → commits (201), or replays (200) |
-| GET    | `/trace/:lotCode/backward`   | logged in      | Tree of everything that went into the lot                     |
-| GET    | `/trace/:lotCode/forward`    | logged in      | Tree of everything made from the lot, plus a flat `affected` list |
-| GET    | `/dashboard/summary`         | logged in      | Stock by item, lots by status, recent movements               |
-| GET    | `/reconciliation`            | admin          | Stock consistency check, PASS or FAIL per item                |
+Base path `/api`. Responses look like `{ success: true, data }` or `{ success: false, message, errors? }`.
 
-Production follows the BOM-driven flow from section 15 of the brief, so the old `POST /lots/produce` with manual inputs is intentionally not implemented.
-
-## Screenshots
-
-Screenshots go in [`docs/screenshots/`](docs/screenshots/). See the list of pages to capture there.
+| Area | Endpoints |
+| --- | --- |
+| Auth | `POST /auth/login`, `GET /auth/me` |
+| Users (admin) | `POST /users`, `GET /users`, `PATCH /users/:id` |
+| Items | `POST /items`, `GET /items`, `PATCH /items/:id` |
+| Recipes | `POST /recipes`, `GET /recipes`, `GET /recipes/:outputItemId`, `PUT /recipes/:id` |
+| Lots | `POST /lots/receive`, `GET /lots`, `GET /lots/code/:lotCode`, `GET /lots/:id/qr`, `PATCH /lots/:id/block`, `PATCH /lots/:id/unblock` |
+| Production | `POST /production/preview`, `POST /production` |
+| Trace | `GET /trace/:lotCode/backward`, `GET /trace/:lotCode/forward` |
+| Reports | `GET /dashboard/summary`, `GET /reconciliation` (admin) |
 
 ## Testing
 
-### Automated
-
 ```bash
-cd server && npm test
+cd server
+npm test        
+npm run lint
 ```
 
-There are 65 tests in 5 files. They run against an in-memory MongoDB **replica set**, so transactions are real.
 
-| Area          | What is covered                                                                                                                                       |
-| ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Auth          | Correct login, wrong password, unknown email (same message), deactivated user, missing, tampered and expired token, token of a later-deactivated user, malformed JSON |
-| Roles         | Operator cannot create items or users, or run reconciliation                                                                                          |
-| Master data   | Duplicate codes and emails (409), immutable item type, recipe stage rule, zero quantities, duplicate inputs, one recipe per item                    |
-| Receive       | Valid lot and movement, negative quantity, unknown item, semi item rejected, **5 simultaneous receipts get 5 unique sequential codes**              |
-| Production    | Preview writes nothing; FIFO split across lots; stock deducted, lot consumed at 0, parents linked; insufficient stock (409, nothing changed); blocked lots skipped; exact qtyPerUnit × quantity used; finished from semi |
-| Concurrency   | **Two simultaneous requests cannot overdraw the same stock**; the **same `requestId` sent twice at once produces one lot**                        |
-| Trace         | Backward and forward trees match known data, including a lot reached by two paths; block returns the affected lots                               |
-| Consistency   | Reconciliation passes after every flow; movements refuse updates and deletes                                                                          |
+## AI development experience
 
-Linting: `npm run lint` in both `server/` and `client/`.
+I used **CodeZero** inside VS Code as an assistant for understanding, testing, debugging and refactoring. It proposes a plan first and changes nothing until I approve, so my workflow was: ask for a plan, read it, change or reject parts, approve, review the diff, run the tests and the app myself, then commit.
 
-### Manual checklist
+An earlier prototype of this project was generated with a different AI tool. I reviewed it, cleaned it up and extended it using CodeZero, and I can explain how the main parts work.
 
-- [ ] Admin: create an operator, items and recipes. Check that a wrong-stage recipe is refused.
-- [ ] Operator: receive raw lots and print a label.
-- [ ] Operator: preview production with too little stock. Check that the item and missing amount are named.
-- [ ] Operator: produce a semi-finished item, then a finished item. Check that a new QR code is shown each time.
-- [ ] Scan the printed or on-screen QR with a phone (needs HTTPS or localhost), or type the code.
-- [ ] Lot Detail: backward trace from a finished lot, forward trace from a raw lot.
-- [ ] Admin: block a raw lot. Check the downstream warning, and that production skips the blocked lot.
-- [ ] Reconciliation shows PASS.
-- [ ] Log in with an expired or invalid token, open a bad lot code and a bad id, and try an empty database.
 
-### Testing and debugging log
 
-Bugs found while building and how they were fixed:
+### Tasks where I used CodeZero
 
-1. **The test suite hung inside Jest.** Every database call timed out, while the same code worked in plain Node. The cause: MongoDB driver 7 loads Node's `os` module with a dynamic `import()`, which Jest's VM sandbox rejects. The driver then sent an empty handshake, and the server refused it with "Missing required sub-document 'driver'". **Fix:** the test helper passes `runtimeAdapters: { os }` to the connection ([tests/helpers.js](server/tests/helpers.js)).
-2. **Unknown API routes returned 401 instead of 404.** The reports router is mounted at `/api` and used `router.use(authenticate)`, which ran for every path that reached it. The 404 test caught it. **Fix:** authentication is attached per route in [reportRoutes.js](server/src/routes/reportRoutes.js).
-3. **The client build failed with "Cannot apply unknown utility class `btn`".** Tailwind v4 cannot `@apply` a class defined in `@layer components`. **Fix:** shared classes are declared with `@utility` in [index.css](client/src/index.css).
-4. **Unclear validation message.** A missing field showed Zod 4's default "Invalid input: expected string, received undefined". **Fix:** a global Zod error map now says "This field is required".
-5. **The main bundle was 740 kB**, mostly the camera library. **Fix:** the Scan page is lazy-loaded, which halves the main bundle.
+[FILL IN: 3 to 5 real tasks. Only list what you actually did. Example layout:]
 
-## Design decisions
-
-- **One `lots` collection for all three stages.**
-  - Raw, semi-finished and finished lots share the same shape: an item, quantities, a status and `parents`.
-  - With a single collection, tracing is the same query at every level: backward follows `parents.lot`, and forward finds lots whose `parents.lot` is in the current set.
-  - Separate collections would need a different query per stage and could not hold a generic tree.
-- **Transactions for production.**
-  - One production deducts several lots, creates one lot and writes several movements.
-  - Without a transaction, a failure halfway would leave stock deducted with no output lot.
-  - Inside the transaction, each deduction is also conditional (`remainingQty ≥ qty` and `status: active`). Two concurrent requests therefore cannot both take the same stock: one conflicts, retries on fresh data and gets a clean 409.
-- **The server recomputes the plan.**
-  - The preview is for people only. On commit the server rebuilds the FIFO plan inside the transaction and never trusts a plan sent by the client.
-- **Idempotent production with `requestId`.**
-  - A unique partial index on `lots.requestId`, plus a check inside the transaction, means a retry returns the existing lot.
-- **Lot codes from an atomic per-day counter.**
-  - `findOneAndUpdate({ _id: 'RAW-20261213' }, { $inc: { seq: 1 } }, { upsert: true })` inside the same transaction. Codes never repeat, and an aborted production gives its number back.
-- **An append-only movement log and reconciliation.**
-  - Stock lives on the lots for fast reads. The movement log is the independent record.
-  - The reconciliation check compares the two, so a bug that changes one without the other is visible.
-- **Express 5.** It forwards errors from async handlers to the error middleware, so the `asyncHandler` wrapper from the original plan is not needed.
+| # | Task | How CodeZero helped | What I verified myself | Outcome |
+| - | ---- | ------------------- | ---------------------- | ------- |
+| 1 | Understanding the production service | Analyzed `productionService.js` and explained FIFO stock allocation, MongoDB transactions, concurrency handling and requestId retry logic. | Checked stock deduction logic, transaction handling and existing concurrency tests. | Identified a requestId validation issue and confirmed that stock deduction and transaction handling were working correctly. |
+| 2 | Improving requestId validation | Proposed a fix to compare the original item, quantity and user when the same requestId is reused. | Reviewed both replay paths and checked the six-decimal quantity comparison requirement. | Prepared a solution to prevent conflicting requestId reuse while preserving identical retries. |
+| 3 | Reviewing production and traceability tests | Analyzed existing Jest and Supertest tests to identify missing test scenarios and edge cases. | Checked existing test coverage to avoid duplicate test cases and verified which scenarios were already covered. | Identified six additional test scenarios to improve production and traceability test coverage. |
+| 4 | Backend security and code quality review | Reviewed logging, error handling, NoSQL injection protection, authentication, authorization and input validation. | Checked Zod validation, JWT verification, bcrypt hashing, role-based middleware and regex handling. | Identified two medium-level security risks and additional operational improvements. |
 
 ## Known limitations
 
-- One organisation only (no multi-tenancy).
-- No email, password reset or refresh tokens. The JWT expires after `JWT_EXPIRES_IN` and the user logs in again.
-- The token is kept in `localStorage`. This is simple, but readable by any script on the page. An httpOnly cookie would be safer.
-- Camera scanning needs HTTPS or localhost and a browser that supports `getUserMedia`. Typing the code always works.
-- No offline mode.
-- Transactions need a MongoDB replica set. Atlas provides one; a plain single local `mongod` does not.
-- Quantities are plain numbers rounded to 6 decimal places, so very small decimals may show rounding.
-- Lot-code dates use the server's local time zone.
-- No file export or reports.
-- No login rate limiting.
+- One organisation only, with no multi-tenancy
+- No password reset, email or refresh tokens
+- The login token is kept in `localStorage`, which is simple but readable by scripts on the page
+- No rate limiting on login
+- Camera scanning needs HTTPS or localhost; typing the lot code always works
+- Transactions need a MongoDB replica set (Atlas provides one)
+- No exports or reports
 
 ## Future improvements
 
-- Purchase orders, BOM approval flows and recipe versioning (recipes are currently edited in place).
-- Low-stock warnings per item.
-- A public origin page for finished products that works without logging in.
-- Reports and CSV export, barcode-printer label templates, and a mobile app.
-- Refresh tokens in httpOnly cookies, rate limiting on login, and an audit of user changes.
-- Redis or queues if production volume grows.
-
-## Tools and AI assistance
-
-Built with Claude Code (Anthropic) in VS Code, working from the project brief. The assistant's output was checked by automated tests (65), ESLint, a production build and an end-to-end API run against a seeded database. [AI_USAGE.md](AI_USAGE.md) records the prompts, what the assistant produced, what was changed or rejected, and the bugs that were caught.
+- Low-stock warnings
+- A public page showing the origin of a finished product
+- Recipe versioning and purchase orders
+- Refresh tokens in httpOnly cookies and login rate limiting
